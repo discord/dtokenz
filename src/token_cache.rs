@@ -9,13 +9,18 @@
 //!
 //! # The directory must belong to one identity
 //!
-//! A cached token is keyed on the credential file (its contents, path, inode and modification
-//! time), not on the subject that file federates as: learning the subject means running the
-//! credential's executable, which is the very work a cache hit is meant to avoid. Whoever can
-//! read the directory and presents the same credential file gets the cached token. So the
-//! directory must be private to one job or identity and deleted with it. The cache refuses a
-//! directory that is a symbolic link, is not owned by the current user, or is accessible by
-//! anyone else, but it cannot tell two jobs of the same user apart.
+//! The directory must be private to one job or identity and deleted with it. That is the rule;
+//! the cache key does not replace it.
+//!
+//! A cached token is keyed on the credential file (its contents, canonical path, inode and
+//! modification time), not on the subject that file federates as: learning the subject means
+//! running the credential's executable, which is the very work a cache hit is meant to avoid.
+//! Whoever can read the directory and presents the same credential file gets the cached token,
+//! and is held back by the same recorded failure. A credential file that jobs with different
+//! identities all read without rewriting it, or a copy that keeps the path, inode and
+//! modification time, has the same key. The cache refuses a directory that is a symbolic link,
+//! is not owned by the current user, or is accessible by anyone else, but it cannot tell two
+//! jobs of the same user apart.
 
 use crate::state::VALID_TOKEN_SLACK;
 use crate::token_source::Token;
@@ -45,8 +50,9 @@ pub(crate) struct CacheKey {
     pub credential_audience: String,
     /// SHA-256 of the whole credential document.
     pub credential_sha256: String,
-    /// Which file the credential document came from: its path, inode and modification time. A
-    /// job that writes its own credential file therefore never shares entries with another.
+    /// Which file the credential document came from: its canonical path, inode and
+    /// modification time. A job that writes its own credential file gets its own entries; jobs
+    /// that read one unchanged file do not.
     pub credential_file: String,
     /// The service account the token is minted as, if any.
     pub service_account: Option<String>,
@@ -428,20 +434,30 @@ impl TokenCache {
         })
     }
 
-    /// Record that this call ran out of time, so that the callers behind it fail at once.
-    fn out_of_time<E: From<anyhow::Error>>(
-        &self,
-        key: &CacheKey,
-        policy: &FetchPolicy,
-        doing: &str,
-    ) -> E {
-        let message = format!(
+    fn out_of_time<E: From<anyhow::Error>>(key: &CacheKey, policy: &FetchPolicy, doing: &str) -> E {
+        E::from(anyhow::anyhow!(
             "timed out {doing} the {}: no result within the {}s allowed for one call",
             key.kind,
             policy.deadline.as_secs()
-        );
-        self.record_failure(key, message.clone());
-        E::from(anyhow::anyhow!(message))
+        ))
+    }
+
+    /// Fetch once, as if there were no cache, but still within the deadline of the call.
+    async fn fetch_without_cache<E, Fut>(
+        key: &CacheKey,
+        policy: &FetchPolicy,
+        deadline: Instant,
+        attempt: Fut,
+    ) -> Result<Token, E>
+    where
+        E: From<anyhow::Error>,
+        Fut: Future<Output = Result<Token, FetchFailure<E>>>,
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, attempt).await {
+            Ok(result) => result.map_err(|failure| failure.error),
+            Err(_) => Err(Self::out_of_time(key, policy, "fetching")),
+        }
     }
 
     /// Say, in one line that is hard to miss, that this process is not caching. Without the
@@ -462,9 +478,14 @@ impl TokenCache {
     /// it has failed for good, callers fail without fetching for `policy.failure_ttl`.
     ///
     /// The whole call, from waiting for the lock to the last retry, ends within
-    /// `policy.deadline`: an attempt still running then is abandoned.
+    /// `policy.deadline`: an attempt still running then is abandoned. That includes whatever
+    /// `fetch` does before it reaches the network, such as running a credential's executable.
     ///
-    /// If the cache directory is unusable, `fetch` runs once as if there were no cache.
+    /// A caller whose own fetch failed or ran out of time records the failure. One that only ran
+    /// out of time waiting for another process does not: that process may yet succeed.
+    ///
+    /// If the cache directory is unusable, `fetch` runs once as if there were no cache, within
+    /// the same deadline.
     pub(crate) async fn get_or_fetch<E, F, Fut>(
         &self,
         key: &CacheKey,
@@ -483,7 +504,7 @@ impl TokenCache {
             Ok(file) => file,
             Err(e) => {
                 self.warn_disabled(&e);
-                return fetch(0).await.map_err(|failure| failure.error);
+                return Self::fetch_without_cache(key, policy, deadline, fetch(0)).await;
             }
         };
 
@@ -500,7 +521,7 @@ impl TokenCache {
                 Err(TryLockError::WouldBlock) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return Err(self.out_of_time(
+                        return Err(Self::out_of_time(
                             key,
                             policy,
                             "waiting for another dtokenz process to fetch",
@@ -510,7 +531,7 @@ impl TokenCache {
                 }
                 Err(TryLockError::Error(e)) => {
                     self.warn_disabled(&anyhow::anyhow!(e).context("locking the cache"));
-                    return fetch(0).await.map_err(|failure| failure.error);
+                    return Self::fetch_without_cache(key, policy, deadline, fetch(0)).await;
                 }
             }
         };
@@ -527,7 +548,11 @@ impl TokenCache {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let failure = match tokio::time::timeout(remaining, fetch(attempt)).await {
-                Err(_) => return Err(self.out_of_time(key, policy, "fetching")),
+                Err(_) => {
+                    let error: E = Self::out_of_time(key, policy, "fetching");
+                    self.record_failure(key, error.to_string());
+                    return Err(error);
+                }
                 Ok(Ok(token)) => {
                     let _ = std::fs::remove_file(self.failure_path(key));
                     if let Err(e) = self.store(key, &token) {
@@ -568,6 +593,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const CHILD_DIR_ENV: &str = "DTOKENZ_TEST_CACHE_CHILD_DIR";
+    const CHILD_HANGS_ENV: &str = "DTOKENZ_TEST_CACHE_CHILD_HANGS";
 
     fn key() -> CacheKey {
         CacheKey {
@@ -949,6 +975,9 @@ mod tests {
                     .map_err(|e| FetchFailure::permanent(IdTokenError::Anyhow(e.into())))?;
                 writeln!(log, "{}", std::process::id())
                     .map_err(|e| FetchFailure::permanent(IdTokenError::Anyhow(e.into())))?;
+                if std::env::var_os(CHILD_HANGS_ENV).is_some() {
+                    std::future::pending::<()>().await;
+                }
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok::<_, Failure>(token(
                     &format!("from-{}", std::process::id()),
@@ -996,6 +1025,95 @@ mod tests {
         assert_eq!(results.len(), 8);
         let expected = format!("from-{}", fetches.trim());
         assert!(results.iter().all(|r| *r == expected), "{results:?}");
+        Ok(())
+    }
+
+    /// The real thing behind [`successor_of_a_dead_holder_keeps_its_original_deadline`]: the
+    /// kernel releases the lock of a process that is killed while fetching.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiter_takes_over_from_a_killed_process() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut holder = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "token_cache::tests::concurrent_processes_child",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DIR_ENV, dir.path())
+            .env(CHILD_HANGS_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        // The child writes this once it holds the lock and is "fetching".
+        let fetches = dir.path().join("fetches");
+        let waiting_since = Instant::now();
+        while !fetches.exists() {
+            if waiting_since.elapsed() > Duration::from_secs(60) {
+                let _ = holder.kill();
+                anyhow::bail!("the child never started fetching");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let cache = TokenCache::new(dir.path().join("cache"))
+            .ok_or_else(|| anyhow::anyhow!("cache should be enabled"))?;
+        let policy = FetchPolicy {
+            deadline: Duration::from_secs(60),
+            ..fast_policy()
+        };
+        let calls = Arc::new(AtomicU32::new(0));
+        let waiter = {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            tokio::spawn(async move {
+                let result: Result<Token, IdTokenError> = cache
+                    .get_or_fetch(&key(), &policy, |_| async {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Failure>(token("successor", chrono::Duration::hours(1)))
+                    })
+                    .await;
+                result
+            })
+        };
+        // The waiter cannot get anywhere while the child lives.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!waiter.is_finished());
+
+        holder.kill()?;
+        holder.wait()?;
+
+        assert_eq!(waiter.await??.token, "successor");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!cache.failure_path(&key()).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hung_attempt_without_a_usable_directory_is_abandoned_too() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = cache(&dir)?;
+        std::fs::create_dir(&cache.dir)?;
+        std::fs::set_permissions(&cache.dir, std::fs::Permissions::from_mode(0o750))?;
+        let policy = FetchPolicy {
+            deadline: Duration::from_millis(200),
+            ..fast_policy()
+        };
+
+        let started = Instant::now();
+        let hung: Result<Token, IdTokenError> = cache
+            .get_or_fetch(&key(), &policy, |_| {
+                std::future::pending::<Result<Token, Failure>>()
+            })
+            .await;
+
+        let Err(error) = hung else {
+            anyhow::bail!("expected a timeout");
+        };
+        assert!(error.to_string().contains("timed out fetching"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(std::fs::read_dir(&cache.dir)?.count(), 0);
         Ok(())
     }
 
@@ -1307,6 +1425,9 @@ mod tests {
         };
         assert!(error.to_string().contains("timed out"), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // Giving up on the wait says nothing about the fetch still under way, so the callers
+        // behind are not told that it failed.
+        assert!(!cache.failure_path(&key()).exists());
         release.notify_one();
         assert_eq!(holder.await??.token, "slow");
         Ok(())

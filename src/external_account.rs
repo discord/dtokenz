@@ -73,16 +73,18 @@ impl CredentialsProvider for InvalidCredentials {
 /// - A throttled or otherwise transient failure is retried a few times. After a failure, other
 ///   processes fail without trying for 15 seconds.
 /// - One call takes 20 seconds at most, counting the wait for another process, the fetch and
-///   its retries. A request still unanswered then is abandoned.
+///   its retries. A request still unanswered then is abandoned. Running the credential's
+///   executable to get the subject token counts towards that time.
 /// - Credentials are built on first use rather than in [`ExternalAccount::new`], so an invalid
 ///   credential file is reported by the first token request instead.
 ///
 /// **The directory must be private to one job or identity, and deleted with it.** Tokens are
 /// stored in plain text, in files with mode 0600. A token is reused for the same credential file
-/// (contents, path, inode and modification time), service account, OAuth client id and scopes.
-/// It is not tied to the subject the credential file federates as, because finding that out
-/// means running the credential's executable in every process. Two workloads that share both
-/// the directory and the credential file therefore share tokens.
+/// (contents, canonical path, inode and modification time), service account, OAuth client id
+/// and scopes. It is not tied to the subject the credential file federates as, because finding
+/// that out means running the credential's executable in every process. Workloads that share
+/// the directory and read the same credential file therefore share tokens, and a failure
+/// recorded by one holds the others back for 15 seconds.
 ///
 /// The directory is created with mode 0700 if missing. It is not used if it is a symbolic link,
 /// is owned by another user, or is accessible by other users; a warning that starts
@@ -103,9 +105,11 @@ pub struct ExternalAccount {
     inner: Arc<RwLock<ExternalAccountInner>>,
 }
 
-/// The path, inode and modification time of the credential file. Each job that writes its own
-/// credential file gets its own cache entries, even for an identical document.
+/// The canonical path, inode and modification time of the credential file. A job that writes
+/// its own credential file gets its own cache entries, even for an identical document.
 fn credential_file_identity(path: &std::path::Path, modified: std::time::SystemTime) -> String {
+    // The same file, however it was named: a relative path depends on the working directory.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let modified = modified
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since_epoch| since_epoch.as_nanos())
@@ -850,6 +854,10 @@ mod tests {
             std::fs::write(&path, "{}")?;
             let first = identity(&path)?;
             assert_eq!(identity(&path)?, first);
+            // The same file by another name.
+            std::fs::create_dir(dir.path().join("sub"))?;
+            let roundabout = dir.path().join("sub").join("..").join("credentials.json");
+            assert_eq!(identity(&roundabout)?, first);
 
             // What a later job's hook does: a new file in the old one's place.
             let replacement = dir.path().join("credentials.json.new");
@@ -963,11 +971,10 @@ mod tests {
                 "cached" => {
                     assert!(first_account.cache.is_some());
                     assert!(!built);
-                    assert!(
-                        first_account
-                            .credential_file
-                            .starts_with(&format!("{}:", credentials.display()))
-                    );
+                    assert!(first_account.credential_file.starts_with(&format!(
+                        "{}:",
+                        std::fs::canonicalize(&credentials)?.display()
+                    )));
                     assert_eq!(second.token, first.token);
                     assert_eq!(requests.exchanges(), 1);
                     assert_eq!(requests.mints(), 1);
