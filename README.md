@@ -31,6 +31,18 @@ The more detailed heuristic is:
 - If GOOGLE_APPLICATION_CREDENTIALS is not set, attempt to see if there is a metadata service, and use that if possible. This will prefer service accounts on e.g. GCP hosts, so if a specific authorized user account is needed, do not use this method.
 - If after all of that, we still don't have a client, attempt to get an authorized user client. If `interactive` is true, then if no credentials are already configured, the web flow will be initialized. If `interactive` is false, an error will be returned. See `AuthorizedUser` for more details about how interactive authentication works.
 
+## Caching external account ID tokens
+
+An external account client exchanges tokens with Google every time a process starts. A tool that is run many times in a row, such as a Bazel credential helper, can exhaust the Security Token Service quota that way. To share tokens between the processes of one workload, set `DTOKENZ_CACHE_DIR` to an absolute path of a directory that belongs to that workload alone, for example a per-job directory that is deleted when the job ends:
+
+- ID tokens are stored there in plain text, in files with mode 0600, and reused until four minutes before they expire. Access tokens are never stored.
+- A token is only reused for the same credential file, service account, OAuth client id and scopes.
+- A file lock lets one process fetch while the others wait for its token. They wait for 20 seconds at most.
+- A throttled exchange (`quota_exceeded`) or other transient failure is retried up to three times, for about 15 seconds at most. After a failure, other processes fail without trying for 15 seconds.
+- The directory is created with mode 0700 if it is missing. If other users can access it, it is not used.
+
+Without `DTOKENZ_CACHE_DIR` nothing is cached or retried. The cache is only available on unix.
+
 ## Web auth flow
 
 If dtokenz attempts to initiate an interactive user authentication, it will:

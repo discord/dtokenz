@@ -8,7 +8,7 @@ use std::path::PathBuf;
 // Per google-cloud-auth-0.22.4/src/token_cache.rs, use ~4 minutes of slack
 // in determining when a local token is expired. This gives us time to both
 // get the token, but also *use* said token.
-const VALID_TOKEN_SLACK: chrono::Duration = chrono::Duration::seconds(240);
+pub(crate) const VALID_TOKEN_SLACK: chrono::Duration = chrono::Duration::seconds(240);
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub(crate) struct PersistedToken {
