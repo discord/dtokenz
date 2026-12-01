@@ -49,6 +49,7 @@ pub mod metadata_service;
 pub mod oauth_config;
 pub mod service_account;
 mod state;
+mod token_cache;
 pub mod token_source;
 
 pub use authorized_user::AuthorizedUser;

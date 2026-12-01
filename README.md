@@ -31,6 +31,25 @@ The more detailed heuristic is:
 - If GOOGLE_APPLICATION_CREDENTIALS is not set, attempt to see if there is a metadata service, and use that if possible. This will prefer service accounts on e.g. GCP hosts, so if a specific authorized user account is needed, do not use this method.
 - If after all of that, we still don't have a client, attempt to get an authorized user client. If `interactive` is true, then if no credentials are already configured, the web flow will be initialized. If `interactive` is false, an error will be returned. See `AuthorizedUser` for more details about how interactive authentication works.
 
+## Caching external account ID tokens
+
+An external account client exchanges tokens with Google every time a process starts. A tool that is run many times in a row, such as a Bazel credential helper, can exhaust the Security Token Service quota that way. To share ID tokens between the processes of one job, set `DTOKENZ_CACHE_DIR` to the absolute path of a directory.
+
+> **The directory must be private to one job or identity, and deleted with it.** Tokens are stored there in plain text. A cached token is tied to the credential file, not to the subject that file federates as: finding out the subject means running the credential's executable in every process, which is the work the cache exists to avoid. Never point jobs with different identities at one directory. The cache key described below narrows the damage if that happens; it does not make it safe.
+
+With the variable set:
+
+- ID tokens are stored in files with mode 0600 and reused until four minutes before they expire. Access tokens are never stored.
+- A token is only reused for the same credential file (its contents, canonical path, inode and modification time), service account, OAuth client id and scopes. So a job that writes a new credential file does not get a token cached for an earlier file. The key does not tell identities apart: jobs that read one credential file that none of them rewrites, or a copy that keeps the path, inode and modification time, have the same key, and share both the token and a recorded failure.
+- A file lock lets one process fetch while the others wait for its token.
+- A throttled exchange (`quota_exceeded`) or other transient failure is retried up to three times. After a failure, other processes fail without trying for 15 seconds.
+- One call takes 20 seconds at most, counting the wait for another process, the fetch and its retries. A request still unanswered then is abandoned. Running the credential's executable counts towards that time. The limit also applies when the directory cannot be used.
+- The directory is created with mode 0700 if it is missing. It is not used if it is a symbolic link, is owned by another user, or is accessible by other users. Cache files that are links, or that other users can access, are ignored.
+
+If the directory cannot be used, the process logs a warning that starts `dtokenz token cache DISABLED`, names the directory and the reason, and fetches its own tokens. Look for that line if the quota errors come back.
+
+Without `DTOKENZ_CACHE_DIR` nothing is cached or retried. The cache is only available on unix.
+
 ## Web auth flow
 
 If dtokenz attempts to initiate an interactive user authentication, it will:

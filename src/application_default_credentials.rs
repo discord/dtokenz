@@ -112,6 +112,16 @@ impl ApplicationDefaultCredentials {
             .join("application_default_credentials.json"))
     }
 
+    /// The file [`Self::load_from_file`] reads: GOOGLE_APPLICATION_CREDENTIALS if set, otherwise
+    /// [`Self::standard_path()`].
+    pub(crate) fn path() -> anyhow::Result<PathBuf> {
+        if let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS") {
+            Ok(PathBuf::from(path))
+        } else {
+            Self::standard_path()
+        }
+    }
+
     /// Attempts to load ApplicationDefaultCredentials if the file exists, and if the type and client id match.
     ///
     /// If the GOOGLE_APPLICATION_CREDENTIALS environment variable is set, that path will be used,
@@ -121,11 +131,7 @@ impl ApplicationDefaultCredentials {
     pub(crate) fn load_from_file(
         client_id: Option<&str>,
     ) -> anyhow::Result<Option<(Self, SystemTime)>> {
-        let path = if let Some(path) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS") {
-            PathBuf::from(path)
-        } else {
-            Self::standard_path()?
-        };
+        let path = Self::path()?;
         if !path.exists() {
             return Ok(None);
         }
