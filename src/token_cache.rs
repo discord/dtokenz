@@ -6,6 +6,16 @@
 //! perform a single exchange between them.
 //!
 //! Nothing here runs unless [`CACHE_DIR_ENV`] names a directory.
+//!
+//! # The directory must belong to one identity
+//!
+//! A cached token is keyed on the credential file (its contents, path, inode and modification
+//! time), not on the subject that file federates as: learning the subject means running the
+//! credential's executable, which is the very work a cache hit is meant to avoid. Whoever can
+//! read the directory and presents the same credential file gets the cached token. So the
+//! directory must be private to one job or identity and deleted with it. The cache refuses a
+//! directory that is a symbolic link, is not owned by the current user, or is accessible by
+//! anyone else, but it cannot tell two jobs of the same user apart.
 
 use crate::state::VALID_TOKEN_SLACK;
 use crate::token_source::Token;
@@ -16,11 +26,12 @@ use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Directory to cache external account tokens in. Unset or empty means no cache.
+/// Directory to cache external account ID tokens in. Unset or empty means no cache.
 ///
-/// The directory must be private to the workload that owns the credentials: tokens are written
-/// there in plain text. It is created with mode 0700 if missing, and ignored if it is accessible
-/// by other users.
+/// The directory must be private to one job or identity and deleted with it: tokens are written
+/// there in plain text, and are served to any process that presents the same credential file.
+/// It is created with mode 0700 if missing. It is not used if it is a symbolic link, is owned by
+/// another user, or is accessible by other users.
 pub const CACHE_DIR_ENV: &str = "DTOKENZ_CACHE_DIR";
 
 const ENTRY_VERSION: u32 = 1;
@@ -34,6 +45,9 @@ pub(crate) struct CacheKey {
     pub credential_audience: String,
     /// SHA-256 of the whole credential document.
     pub credential_sha256: String,
+    /// Which file the credential document came from: its path, inode and modification time. A
+    /// job that writes its own credential file therefore never shares entries with another.
+    pub credential_file: String,
     /// The service account the token is minted as, if any.
     pub service_account: Option<String>,
     /// The audience of the token itself: the OAuth client id.
@@ -52,6 +66,7 @@ impl CacheKey {
         field(&mut hasher, &self.kind);
         field(&mut hasher, &self.credential_audience);
         field(&mut hasher, &self.credential_sha256);
+        field(&mut hasher, &self.credential_file);
         match &self.service_account {
             Some(account) => {
                 hasher.update([1u8]);
@@ -104,16 +119,14 @@ impl<E> FetchFailure<E> {
     }
 }
 
-/// Timing of retries and of waiting on other processes. The defaults keep the worst case well
-/// under the 30 seconds Bazel allows a credential helper.
+/// Timing of retries and of waiting on other processes.
 #[derive(Clone, Debug)]
 pub(crate) struct FetchPolicy {
     /// Wait before each retry of a transient failure; one retry per entry.
     pub retry_delays: Vec<Duration>,
-    /// No retry starts once this much time has passed since the first attempt.
-    pub retry_budget: Duration,
-    /// How long to wait for another process that is fetching the same token.
-    pub lock_timeout: Duration,
+    /// The longest one call may take in all: waiting for another process, fetching, and
+    /// retrying. The default leaves room under the 30 seconds Bazel allows a credential helper.
+    pub deadline: Duration,
     pub lock_poll_interval: Duration,
     /// How long a recorded failure makes other callers fail without trying.
     pub failure_ttl: Duration,
@@ -127,8 +140,7 @@ impl Default for FetchPolicy {
                 Duration::from_secs(2),
                 Duration::from_secs(4),
             ],
-            retry_budget: Duration::from_secs(15),
-            lock_timeout: Duration::from_secs(20),
+            deadline: Duration::from_secs(20),
             lock_poll_interval: Duration::from_millis(25),
             failure_ttl: Duration::from_secs(15),
         }
@@ -148,49 +160,124 @@ impl Drop for LockGuard {
     }
 }
 
+/// File access that trusts nothing another user could have put in place.
 #[cfg(unix)]
-fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if !dir.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("Creating directory {}", dir.display()))?;
+mod private_fs {
+    use anyhow::Context;
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io::Read;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    fn current_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions and always succeeds.
+        unsafe { libc::geteuid() }
     }
-    let metadata = std::fs::metadata(dir)
-        .with_context(|| format!("Fetching metadata from {}", dir.display()))?;
-    if !metadata.is_dir() {
-        anyhow::bail!("{} is not a directory", dir.display());
+
+    fn check_private(metadata: &Metadata, path: &Path) -> anyhow::Result<()> {
+        if metadata.uid() != current_uid() {
+            anyhow::bail!(
+                "{} is owned by uid {}, not by the current user (uid {})",
+                path.display(),
+                metadata.uid(),
+                current_uid()
+            );
+        }
+        let mode = metadata.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "{} is accessible by other users (mode {:03o})",
+                path.display(),
+                mode
+            );
+        }
+        Ok(())
     }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        anyhow::bail!(
-            "{} is accessible by other users (mode {:o}, expected 700)",
-            dir.display(),
-            mode
-        );
+
+    fn check_private_file(file: &File, path: &Path) -> anyhow::Result<()> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            anyhow::bail!("{} is not a regular file", path.display());
+        }
+        check_private(&metadata, path)
     }
-    Ok(())
+
+    /// Create `dir` with mode 0700 if it is missing, and check that it is a real directory
+    /// that only the current user can access.
+    pub(super) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+        let metadata = match std::fs::symlink_metadata(dir) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+                std::fs::symlink_metadata(dir)
+                    .with_context(|| format!("inspecting {}", dir.display()))?
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", dir.display())),
+        };
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("{} is a symbolic link", dir.display());
+        }
+        if !metadata.is_dir() {
+            anyhow::bail!("{} is not a directory", dir.display());
+        }
+        check_private(&metadata, dir)
+    }
+
+    pub(super) fn open_lock_file(path: &Path) -> anyhow::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        check_private_file(&file, path)?;
+        Ok(file)
+    }
+
+    /// The contents of `path`, or `None` if there is no such file. Fails unless it is a regular
+    /// file, not a link, that only the current user can access.
+    pub(super) fn read_private_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut file = match OpenOptions::new()
+            .read(true)
+            // Without O_NONBLOCK, opening a FIFO someone planted would hang.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+        };
+        check_private_file(&file, path)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok(Some(contents))
+    }
 }
 
+/// [`TokenCache::new`] never returns a cache on these platforms, so none of this is reached.
 #[cfg(not(unix))]
-fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
-    anyhow::bail!(
-        "cannot make {} private on this platform; the token cache is only supported on unix",
-        dir.display()
-    )
-}
+mod private_fs {
+    use std::fs::File;
+    use std::path::Path;
 
-fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    pub(super) fn ensure_private_dir(_dir: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("the token cache is only supported on unix")
     }
-    options.open(path)
+
+    pub(super) fn open_lock_file(_path: &Path) -> anyhow::Result<File> {
+        anyhow::bail!("the token cache is only supported on unix")
+    }
+
+    pub(super) fn read_private_file(_path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+        anyhow::bail!("the token cache is only supported on unix")
+    }
 }
 
 fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
@@ -224,12 +311,14 @@ impl TokenCache {
 
     pub(crate) fn new(dir: PathBuf) -> Option<Self> {
         if !cfg!(unix) {
-            tracing::warn!("Ignoring {CACHE_DIR_ENV}: the token cache is only supported on unix");
+            tracing::warn!(
+                "dtokenz token cache DISABLED: {CACHE_DIR_ENV} is only supported on unix"
+            );
             return None;
         }
         if !dir.is_absolute() {
             tracing::warn!(
-                "Ignoring {CACHE_DIR_ENV}: {} is not an absolute path",
+                "dtokenz token cache DISABLED: {CACHE_DIR_ENV}={} is not an absolute path",
                 dir.display()
             );
             return None;
@@ -249,11 +338,21 @@ impl TokenCache {
         self.dir.join(format!("{}.failed.json", key.file_stem()))
     }
 
+    fn read(&self, path: &Path) -> Option<Vec<u8>> {
+        match private_fs::read_private_file(path) {
+            Ok(contents) => contents,
+            Err(e) => {
+                tracing::warn!("Ignoring {}: {e:#}", path.display());
+                None
+            }
+        }
+    }
+
     /// The cached token for exactly this key, unless it is missing, unreadable, or expires
     /// within the usual slack.
     fn load(&self, key: &CacheKey, now: chrono::DateTime<chrono::Utc>) -> Option<Token> {
         let path = self.token_path(key);
-        let contents = std::fs::read(&path).ok()?;
+        let contents = self.read(&path)?;
         let entry: CacheEntry = match serde_json::from_slice(&contents) {
             Ok(entry) => entry,
             Err(e) => {
@@ -280,7 +379,7 @@ impl TokenCache {
     }
 
     fn write_atomically(&self, path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
-        // tempfile creates the file with mode 0600.
+        // tempfile creates the file with mode 0600, and removes it again if we fail below.
         let temp = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(&temp, value)
             .with_context(|| format!("Serializing {}", path.display()))?;
@@ -315,7 +414,7 @@ impl TokenCache {
     }
 
     fn recent_failure(&self, key: &CacheKey, policy: &FetchPolicy) -> Option<String> {
-        let contents = std::fs::read(self.failure_path(key)).ok()?;
+        let contents = self.read(&self.failure_path(key))?;
         let marker: FailureMarker = serde_json::from_slice(&contents).ok()?;
         let age = (chrono::Utc::now() - marker.failed_at).to_std().ok()?;
         (age < policy.failure_ttl).then(|| {
@@ -329,12 +428,41 @@ impl TokenCache {
         })
     }
 
+    /// Record that this call ran out of time, so that the callers behind it fail at once.
+    fn out_of_time<E: From<anyhow::Error>>(
+        &self,
+        key: &CacheKey,
+        policy: &FetchPolicy,
+        doing: &str,
+    ) -> E {
+        let message = format!(
+            "timed out {doing} the {}: no result within the {}s allowed for one call",
+            key.kind,
+            policy.deadline.as_secs()
+        );
+        self.record_failure(key, message.clone());
+        E::from(anyhow::anyhow!(message))
+    }
+
+    /// Say, in one line that is hard to miss, that this process is not caching. Without the
+    /// cache every process exchanges its own tokens, which is what exhausts the quota.
+    fn warn_disabled(&self, reason: &anyhow::Error) {
+        tracing::warn!(
+            "dtokenz token cache DISABLED: {CACHE_DIR_ENV}={} cannot be used: {reason:#}. This \
+             process exchanges its own tokens",
+            self.dir.display()
+        );
+    }
+
     /// Return the cached token for `key`, or run `fetch` and cache what it returns.
     ///
     /// Callers in any number of processes are serialized by a file lock, so one of them fetches
     /// and the others read its result. `fetch` is given the attempt number, starting at 0, and
     /// is called again after a delay while its failures are transient and `policy` allows. Once
     /// it has failed for good, callers fail without fetching for `policy.failure_ttl`.
+    ///
+    /// The whole call, from waiting for the lock to the last retry, ends within
+    /// `policy.deadline`: an attempt still running then is abandoned.
     ///
     /// If the cache directory is unusable, `fetch` runs once as if there were no cache.
     pub(crate) async fn get_or_fetch<E, F, Fut>(
@@ -348,17 +476,17 @@ impl TokenCache {
         F: FnMut(u32) -> Fut + Send,
         Fut: Future<Output = Result<Token, FetchFailure<E>>> + Send,
     {
-        let lock_file = match ensure_private_dir(&self.dir)
-            .and_then(|()| Ok(open_lock_file(&self.lock_path(key))?))
+        let deadline = Instant::now() + policy.deadline;
+        let lock_file = match private_fs::ensure_private_dir(&self.dir)
+            .and_then(|()| private_fs::open_lock_file(&self.lock_path(key)))
         {
             Ok(file) => file,
             Err(e) => {
-                tracing::warn!("Not using the token cache: {e:#}");
+                self.warn_disabled(&e);
                 return fetch(0).await.map_err(|failure| failure.error);
             }
         };
 
-        let waiting_since = Instant::now();
         let _guard = loop {
             if let Some(token) = self.load(key, chrono::Utc::now()) {
                 tracing::debug!("Using the cached {} from {}", key.kind, self.dir.display());
@@ -370,18 +498,18 @@ impl TokenCache {
             match lock_file.try_lock() {
                 Ok(()) => break LockGuard(lock_file),
                 Err(TryLockError::WouldBlock) => {
-                    if waiting_since.elapsed() >= policy.lock_timeout {
-                        return Err(E::from(anyhow::anyhow!(
-                            "timed out after {}s waiting for another dtokenz process to fetch \
-                             the {}",
-                            policy.lock_timeout.as_secs(),
-                            key.kind
-                        )));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(self.out_of_time(
+                            key,
+                            policy,
+                            "waiting for another dtokenz process to fetch",
+                        ));
                     }
-                    tokio::time::sleep(jittered(policy.lock_poll_interval)).await;
+                    tokio::time::sleep(jittered(policy.lock_poll_interval).min(remaining)).await;
                 }
                 Err(TryLockError::Error(e)) => {
-                    tracing::warn!("Not using the token cache: cannot lock it: {e}");
+                    self.warn_disabled(&anyhow::anyhow!(e).context("locking the cache"));
                     return fetch(0).await.map_err(|failure| failure.error);
                 }
             }
@@ -395,27 +523,26 @@ impl TokenCache {
             return Err(E::from(anyhow::anyhow!(message)));
         }
 
-        let fetching_since = Instant::now();
         let mut attempt = 0u32;
         loop {
-            let failure = match fetch(attempt).await {
-                Ok(token) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let failure = match tokio::time::timeout(remaining, fetch(attempt)).await {
+                Err(_) => return Err(self.out_of_time(key, policy, "fetching")),
+                Ok(Ok(token)) => {
                     let _ = std::fs::remove_file(self.failure_path(key));
                     if let Err(e) = self.store(key, &token) {
                         tracing::warn!("Could not cache the {}: {e:#}", key.kind);
                     }
                     return Ok(token);
                 }
-                Err(failure) => failure,
+                Ok(Err(failure)) => failure,
             };
             let delay = policy
                 .retry_delays
                 .get(attempt as usize)
                 .copied()
                 .map(jittered)
-                .filter(|delay| {
-                    failure.transient && fetching_since.elapsed() + *delay <= policy.retry_budget
-                });
+                .filter(|delay| failure.transient && Instant::now() + *delay < deadline);
             let Some(delay) = delay else {
                 self.record_failure(key, error_chain(&failure.error));
                 return Err(failure.error);
@@ -447,6 +574,7 @@ mod tests {
             kind: "id_token".to_string(),
             credential_audience: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a".to_string(),
             credential_sha256: "abc".to_string(),
+            credential_file: "/job/1/credentials.json:1:2".to_string(),
             service_account: Some("bridge@p.iam.gserviceaccount.com".to_string()),
             token_audience: "client-id".to_string(),
             scopes: vec!["openid".to_string()],
@@ -594,6 +722,10 @@ mod tests {
                 ..key()
             },
             CacheKey {
+                credential_file: "/job/2/credentials.json:1:2".to_string(),
+                ..key()
+            },
+            CacheKey {
                 service_account: Some("other@p.iam.gserviceaccount.com".to_string()),
                 ..key()
             },
@@ -684,6 +816,73 @@ mod tests {
         assert_eq!(second.token, "second");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read_dir(&cache.dir)?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn symlinked_directory_is_not_used() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = cache(&dir)?;
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir(&target)?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
+        std::os::unix::fs::symlink(&target, &cache.dir)?;
+        let calls = AtomicU32::new(0);
+        let hour = chrono::Duration::hours(1);
+
+        fetch_counted(&cache, &key(), &calls, "first", hour).await?;
+        let second = fetch_counted(&cache, &key(), &calls, "second", hour).await?;
+
+        assert_eq!(second.token, "second");
+        assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_files_that_are_links_or_open_to_others_are_not_trusted() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = cache(&dir)?;
+        let calls = AtomicU32::new(0);
+        let hour = chrono::Duration::hours(1);
+        fetch_counted(&cache, &key(), &calls, "first", hour).await?;
+        let path = cache.token_path(&key());
+
+        // Readable by others: whoever made it so may have written it too.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        let fetched = fetch_counted(&cache, &key(), &calls, "second", hour).await?;
+        assert_eq!(fetched.token, "second");
+
+        // A link to a perfectly valid entry kept somewhere else.
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::rename(&path, &elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, &path)?;
+        let fetched = fetch_counted(&cache, &key(), &calls, "third", hour).await?;
+        assert_eq!(fetched.token, "third");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Storing replaced the link with a real file; it did not write through it.
+        assert!(std::fs::symlink_metadata(&path)?.is_file());
+        assert!(std::fs::read_to_string(&elsewhere)?.contains("second"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lock_file_that_is_a_link_disables_the_cache() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = cache(&dir)?;
+        std::fs::DirBuilder::new().create(&cache.dir)?;
+        std::fs::set_permissions(&cache.dir, std::fs::Permissions::from_mode(0o700))?;
+        let elsewhere = dir.path().join("elsewhere.lock");
+        std::fs::write(&elsewhere, "")?;
+        std::os::unix::fs::symlink(&elsewhere, cache.lock_path(&key()))?;
+        let calls = AtomicU32::new(0);
+        let hour = chrono::Duration::hours(1);
+
+        fetch_counted(&cache, &key(), &calls, "first", hour).await?;
+        let second = fetch_counted(&cache, &key(), &calls, "second", hour).await?;
+
+        assert_eq!(second.token, "second");
+        assert!(!cache.token_path(&key()).exists());
         Ok(())
     }
 
@@ -847,16 +1046,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_stop_at_the_budget() -> anyhow::Result<()> {
+    async fn no_retry_starts_that_would_pass_the_deadline() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = cache(&dir)?;
         let calls = AtomicU32::new(0);
+        // The first retry fits easily; the second would end long after the deadline.
         let policy = FetchPolicy {
-            retry_delays: vec![Duration::from_millis(20); 3],
-            retry_budget: Duration::from_millis(30),
+            retry_delays: vec![Duration::from_millis(1), Duration::from_secs(600)],
+            deadline: Duration::from_secs(60),
             ..fast_policy()
         };
 
+        let started = Instant::now();
         let result: Result<Token, IdTokenError> = cache
             .get_or_fetch(&key(), &policy, |_| async {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -864,8 +1065,122 @@ mod tests {
             })
             .await;
 
-        assert!(result.is_err());
+        let Err(error) = result else {
+            anyhow::bail!("expected an error");
+        };
+        assert_eq!(error.to_string(), "quota_exceeded");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hung_attempt_is_abandoned_at_the_deadline() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = cache(&dir)?;
+        let policy = FetchPolicy {
+            deadline: Duration::from_millis(200),
+            ..fast_policy()
+        };
+
+        let started = Instant::now();
+        let hung: Result<Token, IdTokenError> = cache
+            .get_or_fetch(&key(), &policy, |_| {
+                std::future::pending::<Result<Token, Failure>>()
+            })
+            .await;
+
+        let Err(error) = hung else {
+            anyhow::bail!("expected a timeout");
+        };
+        assert!(error.to_string().contains("timed out fetching"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // The next caller is told about it instead of hanging in turn.
+        let calls = AtomicU32::new(0);
+        let next: Result<Token, IdTokenError> = cache
+            .get_or_fetch(&key(), &policy, |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, Failure>(token("unused", chrono::Duration::hours(1)))
+            })
+            .await;
+        let Err(error) = next else {
+            anyhow::bail!("expected the recorded failure");
+        };
+        assert!(error.to_string().contains("timed out fetching"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// A holder that is killed leaves no token and no failure marker. Whoever takes over has
+    /// only what is left of its own deadline, not a fresh one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn successor_of_a_dead_holder_keeps_its_original_deadline() -> anyhow::Result<()> {
+        for successor_hangs in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let cache = cache(&dir)?;
+            let policy = FetchPolicy {
+                deadline: Duration::from_millis(1500),
+                ..fast_policy()
+            };
+
+            let holder = {
+                let cache = cache.clone();
+                let policy = FetchPolicy {
+                    deadline: Duration::from_secs(600),
+                    ..fast_policy()
+                };
+                tokio::spawn(async move {
+                    let result: Result<Token, IdTokenError> = cache
+                        .get_or_fetch(&key(), &policy, |_| {
+                            std::future::pending::<Result<Token, Failure>>()
+                        })
+                        .await;
+                    result
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let started = Instant::now();
+            let waiters: Vec<_> = (0..4)
+                .map(|_| {
+                    let cache = cache.clone();
+                    let policy = policy.clone();
+                    tokio::spawn(async move {
+                        let result: Result<Token, IdTokenError> = cache
+                            .get_or_fetch(&key(), &policy, |_| async move {
+                                if successor_hangs {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok::<_, Failure>(token("successor", chrono::Duration::hours(1)))
+                            })
+                            .await;
+                        result
+                    })
+                })
+                .collect();
+            // Dropping the holder releases its lock, as the kernel does for a dead process.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            holder.abort();
+            let _ = holder.await;
+
+            for waiter in waiters {
+                match waiter.await? {
+                    Ok(fetched) if !successor_hangs => assert_eq!(fetched.token, "successor"),
+                    Err(e) if successor_hangs => {
+                        assert!(e.to_string().contains("timed out"), "{e}")
+                    }
+                    other => anyhow::bail!("unexpected result: {other:?}"),
+                }
+            }
+            // Every waiter is done by its own deadline, plus slack for a loaded machine: the
+            // time spent waiting for the dead holder was not handed back.
+            assert!(started.elapsed() < Duration::from_millis(1500 + 1000));
+            if successor_hangs {
+                assert!(started.elapsed() >= Duration::from_millis(1400));
+            }
+        }
         Ok(())
     }
 
@@ -956,17 +1271,22 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let cache = cache(&dir)?;
         let policy = FetchPolicy {
-            lock_timeout: Duration::from_millis(50),
+            deadline: Duration::from_millis(50),
             ..fast_policy()
         };
 
+        let release = Arc::new(tokio::sync::Notify::new());
         let holder = {
             let cache = cache.clone();
-            let policy = policy.clone();
+            let release = release.clone();
+            let policy = FetchPolicy {
+                deadline: Duration::from_secs(60),
+                ..fast_policy()
+            };
             tokio::spawn(async move {
                 let result: Result<Token, IdTokenError> = cache
                     .get_or_fetch(&key(), &policy, |_| async {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        release.notified().await;
                         Ok::<_, Failure>(token("slow", chrono::Duration::hours(1)))
                     })
                     .await;
@@ -987,6 +1307,7 @@ mod tests {
         };
         assert!(error.to_string().contains("timed out"), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        release.notify_one();
         assert_eq!(holder.await??.token, "slow");
         Ok(())
     }

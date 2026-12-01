@@ -70,22 +70,53 @@ impl CredentialsProvider for InvalidCredentials {
 /// processes (a Bazel credential helper, say) share one token exchange:
 ///
 /// - Only one process at a time fetches; the others wait for it and use its token.
-/// - A throttled or otherwise transient failure is retried a few times, for about 15 seconds
-///   at most. After a failure, other processes fail without trying for 15 seconds.
+/// - A throttled or otherwise transient failure is retried a few times. After a failure, other
+///   processes fail without trying for 15 seconds.
+/// - One call takes 20 seconds at most, counting the wait for another process, the fetch and
+///   its retries. A request still unanswered then is abandoned.
 /// - Credentials are built on first use rather than in [`ExternalAccount::new`], so an invalid
 ///   credential file is reported by the first token request instead.
 ///
-/// The directory must belong to one workload only, for example a per-job directory that is
-/// deleted when the job ends: tokens are stored in plain text, in files with mode 0600. It is
-/// created with mode 0700 if missing, and not used if other users can access it. Access tokens
+/// **The directory must be private to one job or identity, and deleted with it.** Tokens are
+/// stored in plain text, in files with mode 0600. A token is reused for the same credential file
+/// (contents, path, inode and modification time), service account, OAuth client id and scopes.
+/// It is not tied to the subject the credential file federates as, because finding that out
+/// means running the credential's executable in every process. Two workloads that share both
+/// the directory and the credential file therefore share tokens.
+///
+/// The directory is created with mode 0700 if missing. It is not used if it is a symbolic link,
+/// is owned by another user, or is accessible by other users; a warning that starts
+/// `dtokenz token cache DISABLED` says so, and the process fetches its own tokens. Access tokens
 /// are never cached on disk.
 pub struct ExternalAccount {
     oauth_config: OAuthConfig,
     adc: ExternalAccountDetails,
     id_token_service_account: Option<String>,
     cache: Option<TokenCache>,
+    /// Which file `adc` was read from; part of the cache key.
+    credential_file: String,
     fetch_policy: FetchPolicy,
+    iam_credentials_url: String,
+    /// Tests mint their own ID tokens, which Google's keys cannot verify.
+    #[cfg(test)]
+    verify_id_tokens: bool,
     inner: Arc<RwLock<ExternalAccountInner>>,
+}
+
+/// The path, inode and modification time of the credential file. Each job that writes its own
+/// credential file gets its own cache entries, even for an identical document.
+fn credential_file_identity(path: &std::path::Path, modified: std::time::SystemTime) -> String {
+    let modified = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since_epoch| since_epoch.as_nanos())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    let inode = std::fs::metadata(path)
+        .map(|metadata| std::os::unix::fs::MetadataExt::ino(&metadata))
+        .unwrap_or_default();
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    format!("{}:{inode}:{modified}", path.display())
 }
 
 impl ExternalAccount {
@@ -94,8 +125,10 @@ impl ExternalAccount {
         oauth_config: &OAuthConfig,
         scopes: &[impl AsRef<str>],
     ) -> anyhow::Result<Option<Self>> {
-        let adc = match ApplicationDefaultCredentials::load_from_file(None)? {
-            Some((ApplicationDefaultCredentials::ExternalAccount(adc), _)) => adc,
+        let (adc, modified) = match ApplicationDefaultCredentials::load_from_file(None)? {
+            Some((ApplicationDefaultCredentials::ExternalAccount(adc), modified)) => {
+                (adc, modified)
+            }
             _ => return Ok(None),
         };
         let scopes: Vec<_> = scopes.iter().map(|s| s.as_ref().to_string()).collect();
@@ -105,12 +138,18 @@ impl ExternalAccount {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         });
+        let cache = TokenCache::from_env();
+        let credential_file = match &cache {
+            Some(_) => credential_file_identity(&ApplicationDefaultCredentials::path()?, modified),
+            None => String::new(),
+        };
         Self::from_details(
             oauth_config,
             adc,
             scopes,
             id_token_service_account,
-            TokenCache::from_env(),
+            cache,
+            credential_file,
         )
         .map(Some)
     }
@@ -121,6 +160,7 @@ impl ExternalAccount {
         scopes: Vec<String>,
         id_token_service_account: Option<String>,
         cache: Option<TokenCache>,
+        credential_file: String,
     ) -> anyhow::Result<Self> {
         let (credentials, federated_credentials) = if cache.is_some() {
             (None, None)
@@ -135,7 +175,11 @@ impl ExternalAccount {
             adc,
             id_token_service_account,
             cache,
+            credential_file,
             fetch_policy: FetchPolicy::default(),
+            iam_credentials_url: IAM_CREDENTIALS_URL.to_string(),
+            #[cfg(test)]
+            verify_id_tokens: true,
             inner: Arc::new(RwLock::new(ExternalAccountInner {
                 credentials,
                 federated_credentials,
@@ -220,19 +264,25 @@ impl ExternalAccount {
     ) -> Result<Token, FetchFailure<IdTokenError>> {
         let bearer = self.fetch_bearer(rebuild).await?;
         let jwt = generate_id_token_attempt(
-            IAM_CREDENTIALS_URL,
+            &self.iam_credentials_url,
             service_account,
             &self.oauth_config.web.client_id,
             &bearer,
         )
         .await?;
+        #[cfg(test)]
+        if !self.verify_id_tokens {
+            return Token::decode_self_signed_jwt(jwt)
+                .map_err(|e| FetchFailure::permanent(IdTokenError::Anyhow(e)));
+        }
         Token::from_id_token(jwt)
             .await
             .map_err(|e| FetchFailure::permanent(IdTokenError::Anyhow(e)))
     }
 
-    /// Everything the ID token depends on: which credential asked, for which service account,
-    /// and for which audience.
+    /// Everything the ID token depends on that can be known without fetching anything: which
+    /// credential file asked, for which service account, and for which audience. The subject the
+    /// credential federates as is not part of it; see [`ExternalAccount`].
     fn id_token_cache_key(&self, service_account: &str, scopes: &[String]) -> CacheKey {
         CacheKey {
             kind: "id_token".to_string(),
@@ -240,6 +290,7 @@ impl ExternalAccount {
             credential_sha256: hex::encode(sha2::Sha256::digest(
                 self.adc.to_json().to_string().as_bytes(),
             )),
+            credential_file: self.credential_file.clone(),
             service_account: Some(service_account.to_string()),
             token_audience: self.oauth_config.web.client_id.clone(),
             scopes: scopes.iter().cloned().sorted().collect(),
@@ -525,27 +576,80 @@ mod tests {
     #[cfg(unix)]
     mod with_cache {
         use super::*;
+        use base64::Engine;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        /// A Security Token Service that answers with each of `responses` in turn, repeating the
-        /// last one, and counts the exchanges it is asked for.
-        fn sts_server(
-            responses: Vec<(StatusCode, serde_json::Value)>,
-        ) -> anyhow::Result<(axum_test::TestServer, Arc<AtomicUsize>)> {
-            let exchanges = Arc::new(AtomicUsize::new(0));
-            let counter = exchanges.clone();
-            let app = axum::Router::new().route(
-                "/v1/token",
-                post(move || {
-                    let n = counter.fetch_add(1, Ordering::SeqCst);
-                    let (status, body) = responses[n.min(responses.len() - 1)].clone();
-                    async move { (status, Json(body)) }
-                }),
-            );
+        const CHILD_ENV: &str = "DTOKENZ_TEST_CONSTRUCTOR_CHILD";
+
+        /// How often the fake Google below was asked for each thing.
+        #[derive(Clone, Default)]
+        struct Requests {
+            exchanges: Arc<AtomicUsize>,
+            mints: Arc<AtomicUsize>,
+        }
+
+        impl Requests {
+            fn exchanges(&self) -> usize {
+                self.exchanges.load(Ordering::SeqCst)
+            }
+
+            fn mints(&self) -> usize {
+                self.mints.load(Ordering::SeqCst)
+            }
+        }
+
+        /// A Security Token Service that answers with each of `sts_responses` in turn, repeating
+        /// the last one, and an IAM Credentials API that mints a different ID token every time
+        /// it is given the federated token.
+        fn google(
+            sts_responses: Vec<(StatusCode, serde_json::Value)>,
+        ) -> anyhow::Result<(axum_test::TestServer, Requests)> {
+            let requests = Requests::default();
+            let exchanges = requests.exchanges.clone();
+            let mints = requests.mints.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/token",
+                    post(move || {
+                        let n = exchanges.fetch_add(1, Ordering::SeqCst);
+                        let (status, body) = sts_responses[n.min(sts_responses.len() - 1)].clone();
+                        async move { (status, Json(body)) }
+                    }),
+                )
+                .route(
+                    "/v1/projects/-/serviceAccounts/{account}",
+                    post(move |headers: HeaderMap| {
+                        let authorized = headers
+                            .get("authorization")
+                            .is_some_and(|h| h == "Bearer federated-token");
+                        let n = mints.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if !authorized {
+                                return (StatusCode::FORBIDDEN, Json(serde_json::json!({})));
+                            }
+                            let now = chrono::Utc::now().timestamp();
+                            let claims = serde_json::json!({
+                                "iss": "https://accounts.google.com",
+                                "sub": format!("mint-{n}"),
+                                "iat": now,
+                                "exp": now + 3600,
+                            });
+                            let encode = |value: &serde_json::Value| {
+                                base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(value.to_string())
+                            };
+                            let jwt = format!(
+                                "{}.{}.unsigned",
+                                encode(&serde_json::json!({ "alg": "none" })),
+                                encode(&claims)
+                            );
+                            (StatusCode::OK, Json(serde_json::json!({ "token": jwt })))
+                        }
+                    }),
+                );
             let server = axum_test::TestServer::builder()
                 .http_transport()
                 .build(app)?;
-            Ok((server, exchanges))
+            Ok((server, requests))
         }
 
         fn sts_success() -> (StatusCode, serde_json::Value) {
@@ -570,20 +674,47 @@ mod tests {
             )
         }
 
-        /// An external account federating through `sts`, caching in `dir` if `cached`.
+        /// A credential document that federates through `google`.
+        fn credential_document(
+            google: &axum_test::TestServer,
+            dir: &std::path::Path,
+        ) -> anyhow::Result<serde_json::Value> {
+            let subject_token = dir.join("subject-token");
+            std::fs::write(&subject_token, "subject-token")?;
+            Ok(serde_json::json!({
+                "type": "external_account",
+                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/buildkite/providers/buildkite-base",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": format!("{}/v1/token", base_url(google)?),
+                "credential_source": { "file": subject_token, "format": { "type": "text" } },
+            }))
+        }
+
+        /// Send ID token requests to `google`, and accept the unsigned tokens it mints.
+        fn use_fake_google(
+            account: &mut ExternalAccount,
+            google: &axum_test::TestServer,
+        ) -> anyhow::Result<()> {
+            account.iam_credentials_url = base_url(google)?;
+            account.verify_id_tokens = false;
+            account.fetch_policy = FetchPolicy {
+                retry_delays: vec![std::time::Duration::from_millis(5); 3],
+                ..FetchPolicy::default()
+            };
+            Ok(())
+        }
+
+        /// An external account federating through `google`, caching in `dir` if `cached`. Each
+        /// call stands for a new process of the same job.
         fn account(
-            sts: &axum_test::TestServer,
+            google: &axum_test::TestServer,
             dir: &tempfile::TempDir,
             cached: bool,
         ) -> anyhow::Result<ExternalAccount> {
-            let subject_token = dir.path().join("subject-token");
-            std::fs::write(&subject_token, "subject-token")?;
-            let adc: ExternalAccountDetails = serde_json::from_value(serde_json::json!({
-                "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/buildkite/providers/buildkite-base",
-                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-                "token_url": format!("{}/v1/token", base_url(sts)?),
-                "credential_source": { "file": subject_token, "format": { "type": "text" } },
-            }))?;
+            let adc = match serde_json::from_value(credential_document(google, dir.path())?)? {
+                ApplicationDefaultCredentials::ExternalAccount(adc) => adc,
+                other => anyhow::bail!("expected an external account, got {other:?}"),
+            };
             let cache = if cached {
                 Some(
                     TokenCache::new(dir.path().join("cache"))
@@ -598,70 +729,83 @@ mod tests {
                 vec!["openid".to_string()],
                 Some(SA.to_string()),
                 cache,
+                "/job/credentials.json:1:2".to_string(),
             )?;
-            account.fetch_policy = FetchPolicy {
-                retry_delays: vec![std::time::Duration::from_millis(5); 3],
-                ..FetchPolicy::default()
-            };
+            use_fake_google(&mut account, google)?;
             Ok(account)
         }
 
-        /// Fetch the federated bearer token the way an ID token fetch does, through the cache's
-        /// lock and retries, standing in for the ID token that only Google can sign.
-        async fn bearer_through_cache(account: &ExternalAccount) -> Result<Token, IdTokenError> {
-            let cache = account
-                .cache
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("cache should be enabled"))?;
-            let key = account.id_token_cache_key(SA, &["openid".to_string()]);
-            cache
-                .get_or_fetch(&key, &account.fetch_policy, |attempt| async move {
-                    Ok(Token {
-                        token: account.fetch_bearer(attempt > 0).await?,
-                        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                    })
-                })
-                .await
+        #[tokio::test]
+        async fn id_token_is_minted_once_and_then_served_from_the_cache() -> anyhow::Result<()> {
+            let (google, requests) = google(vec![sts_success()])?;
+            let dir = tempfile::tempdir()?;
+
+            let first = account(&google, &dir, true)?.get_id_token_impl().await?;
+            let second = account(&google, &dir, true)?.get_id_token_impl().await?;
+
+            assert_eq!(second.token, first.token);
+            assert_eq!(second.expires_at, first.expires_at);
+            // Give anything running in the background the chance to show itself.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(requests.exchanges(), 1);
+            assert_eq!(requests.mints(), 1);
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn accounts_starting_together_mint_one_id_token() -> anyhow::Result<()> {
+            let (google, requests) = google(vec![sts_success()])?;
+            let dir = tempfile::tempdir()?;
+            let accounts = (0..8)
+                .map(|_| account(&google, &dir, true))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+
+            let tasks: Vec<_> = accounts
+                .into_iter()
+                .map(|account| tokio::spawn(async move { account.get_id_token_impl().await }))
+                .collect();
+            let mut tokens = Vec::new();
+            for task in tasks {
+                tokens.push(task.await??.token);
+            }
+
+            tokens.dedup();
+            assert_eq!(tokens.len(), 1);
+            assert_eq!(requests.exchanges(), 1);
+            assert_eq!(requests.mints(), 1);
+            Ok(())
         }
 
         #[tokio::test]
-        async fn cached_id_token_is_served_without_an_exchange() -> anyhow::Result<()> {
-            let (sts, exchanges) = sts_server(vec![sts_success()])?;
+        async fn without_a_cache_every_account_mints_its_own() -> anyhow::Result<()> {
+            let (google, requests) = google(vec![sts_success()])?;
             let dir = tempfile::tempdir()?;
-            let account = account(&sts, &dir, true)?;
-            let cache = account
-                .cache
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("cache should be enabled"))?;
-            let key = account.id_token_cache_key(SA, &["openid".to_string()]);
-            let stored: Token = cache
-                .get_or_fetch(&key, &account.fetch_policy, |_| async {
-                    Ok::<_, FetchFailure<IdTokenError>>(Token {
-                        token: "signed.id.token".to_string(),
-                        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-                    })
-                })
-                .await?;
+            let first_account = account(&google, &dir, false)?;
+            {
+                let inner = first_account.inner.read().await;
+                assert!(inner.credentials.is_some());
+                assert!(inner.federated_credentials.is_some());
+            }
 
-            let token = account.get_id_token_impl().await?;
+            let first = first_account.get_id_token_impl().await?;
+            let second = account(&google, &dir, false)?.get_id_token_impl().await?;
 
-            assert_eq!(token.token, "signed.id.token");
-            assert_eq!(token.expires_at, stored.expires_at);
-            // Give anything running in the background the chance to show itself.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+            assert_ne!(second.token, first.token);
+            assert_eq!(requests.mints(), 2);
+            assert!(!dir.path().join("cache").exists());
             Ok(())
         }
 
         #[tokio::test]
         async fn id_token_cache_key_follows_the_identity() -> anyhow::Result<()> {
-            let (sts, _) = sts_server(vec![sts_success()])?;
+            let (google, _) = google(vec![sts_success()])?;
             let dir = tempfile::tempdir()?;
-            let account = account(&sts, &dir, true)?;
+            let account = account(&google, &dir, true)?;
             let scopes = ["openid".to_string(), "email".to_string()];
             let key = account.id_token_cache_key(SA, &scopes);
 
             assert_eq!(key.credential_audience, account.adc.audience);
+            assert_eq!(key.credential_file, "/job/credentials.json:1:2");
             assert_eq!(key.service_account.as_deref(), Some(SA));
             assert_eq!(key.token_audience, crate::CLOUD_SDK_CONFIG.web.client_id);
             assert_eq!(key.scopes, ["email", "openid"]);
@@ -678,46 +822,69 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn without_a_cache_credentials_are_built_up_front() -> anyhow::Result<()> {
-            let (sts, _) = sts_server(vec![sts_success()])?;
+        async fn another_credential_file_with_the_same_contents_is_not_served() -> anyhow::Result<()>
+        {
+            let (google, requests) = google(vec![sts_success()])?;
             let dir = tempfile::tempdir()?;
-            let account = account(&sts, &dir, false)?;
+            let first = account(&google, &dir, true)?.get_id_token_impl().await?;
 
-            assert!(account.cache.is_none());
-            let inner = account.inner.read().await;
-            assert!(inner.credentials.is_some());
-            assert!(inner.federated_credentials.is_some());
-            assert!(!dir.path().join("cache").exists());
+            let mut next_job = account(&google, &dir, true)?;
+            next_job.credential_file = "/job/credentials.json:3:4".to_string();
+            let second = next_job.get_id_token_impl().await?;
+
+            assert_ne!(second.token, first.token);
+            assert_eq!(requests.mints(), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn credential_file_identity_changes_when_the_file_is_rewritten() -> anyhow::Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("credentials.json");
+            let identity = |path: &std::path::Path| -> anyhow::Result<String> {
+                Ok(credential_file_identity(
+                    path,
+                    std::fs::metadata(path)?.modified()?,
+                ))
+            };
+            std::fs::write(&path, "{}")?;
+            let first = identity(&path)?;
+            assert_eq!(identity(&path)?, first);
+
+            // What a later job's hook does: a new file in the old one's place.
+            let replacement = dir.path().join("credentials.json.new");
+            std::fs::write(&replacement, "{}")?;
+            std::fs::rename(&replacement, &path)?;
+            assert_ne!(identity(&path)?, first);
             Ok(())
         }
 
         #[tokio::test]
         async fn throttled_exchange_is_retried() -> anyhow::Result<()> {
             for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::FORBIDDEN] {
-                let (sts, exchanges) = sts_server(vec![
+                let (google, requests) = google(vec![
                     sts_throttled(status),
                     sts_throttled(status),
                     sts_success(),
                 ])?;
                 let dir = tempfile::tempdir()?;
-                let account = account(&sts, &dir, true)?;
 
-                let token = bearer_through_cache(&account).await?;
+                let token = account(&google, &dir, true)?.get_id_token_impl().await?;
 
-                assert_eq!(token.token, "federated-token");
-                assert_eq!(exchanges.load(Ordering::SeqCst), 3, "{status}");
+                assert!(!token.token.is_empty());
+                assert_eq!(requests.exchanges(), 3, "{status}");
+                assert_eq!(requests.mints(), 1, "{status}");
             }
             Ok(())
         }
 
         #[tokio::test]
         async fn exchange_throttled_for_good_fails_once_for_everyone() -> anyhow::Result<()> {
-            let (sts, exchanges) = sts_server(vec![sts_throttled(StatusCode::TOO_MANY_REQUESTS)])?;
+            let (google, requests) = google(vec![sts_throttled(StatusCode::TOO_MANY_REQUESTS)])?;
             let dir = tempfile::tempdir()?;
-            let account = account(&sts, &dir, true)?;
 
-            let first = bearer_through_cache(&account).await;
-            let second = bearer_through_cache(&account).await;
+            let first = account(&google, &dir, true)?.get_id_token_impl().await;
+            let second = account(&google, &dir, true)?.get_id_token_impl().await;
 
             let (Err(first), Err(second)) = (first, second) else {
                 anyhow::bail!("expected both to fail");
@@ -726,14 +893,15 @@ mod tests {
             assert!(second.to_string().contains("another dtokenz process"));
             assert!(second.to_string().contains("quota_exceeded"), "{second}");
             // The first attempt and three retries of the first caller; none for the second.
-            assert_eq!(exchanges.load(Ordering::SeqCst), 4);
+            assert_eq!(requests.exchanges(), 4);
+            assert_eq!(requests.mints(), 0);
             Ok(())
         }
 
         #[tokio::test]
         async fn rejected_exchange_is_not_retried() -> anyhow::Result<()> {
             for status in [StatusCode::BAD_REQUEST, StatusCode::FORBIDDEN] {
-                let (sts, exchanges) = sts_server(vec![(
+                let (google, requests) = google(vec![(
                     status,
                     serde_json::json!({
                         "error": "unauthorized_client",
@@ -741,12 +909,133 @@ mod tests {
                     }),
                 )])?;
                 let dir = tempfile::tempdir()?;
-                let account = account(&sts, &dir, true)?;
 
-                let result = bearer_through_cache(&account).await;
+                let result = account(&google, &dir, true)?.get_id_token_impl().await;
 
                 assert!(result.is_err());
-                assert_eq!(exchanges.load(Ordering::SeqCst), 1, "{status}");
+                assert_eq!(requests.exchanges(), 1, "{status}");
+            }
+            Ok(())
+        }
+
+        /// Not a test of its own: [`public_constructor_follows_the_environment`] runs this test
+        /// binary with `CHILD_ENV` set, because [`ExternalAccount::new`] reads the environment
+        /// of the process.
+        #[tokio::test]
+        async fn public_constructor_child() -> anyhow::Result<()> {
+            let Ok(mode) = std::env::var(CHILD_ENV) else {
+                return Ok(());
+            };
+            let credentials = std::path::PathBuf::from(
+                std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+                    .ok_or_else(|| anyhow::anyhow!("no credential file named"))?,
+            );
+            let input = credentials
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("credential file has no directory"))?;
+            let (google, requests) = google(vec![sts_success()])?;
+            std::fs::write(
+                &credentials,
+                credential_document(&google, input)?.to_string(),
+            )?;
+
+            let new_account = || async {
+                let mut account =
+                    ExternalAccount::new(&crate::CLOUD_SDK_CONFIG, &["openid".to_string()])
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("expected an external account"))?;
+                use_fake_google(&mut account, &google)?;
+                Ok::<_, anyhow::Error>(account)
+            };
+            let first_account = new_account().await?;
+            assert_eq!(first_account.id_token_service_account(), Some(SA));
+            let built = first_account.inner.read().await.credentials.is_some();
+            let first = first_account.get_id_token_impl().await?;
+            let second = new_account().await?.get_id_token_impl().await?;
+
+            match mode.as_str() {
+                "uncached" => {
+                    assert!(first_account.cache.is_none());
+                    assert!(built);
+                    assert_ne!(second.token, first.token);
+                    assert_eq!(requests.mints(), 2);
+                }
+                "cached" => {
+                    assert!(first_account.cache.is_some());
+                    assert!(!built);
+                    assert!(
+                        first_account
+                            .credential_file
+                            .starts_with(&format!("{}:", credentials.display()))
+                    );
+                    assert_eq!(second.token, first.token);
+                    assert_eq!(requests.exchanges(), 1);
+                    assert_eq!(requests.mints(), 1);
+                }
+                other => anyhow::bail!("unknown mode {other}"),
+            }
+            std::fs::write(input.join("child-finished"), mode)?;
+            Ok(())
+        }
+
+        #[test]
+        fn public_constructor_follows_the_environment() -> anyhow::Result<()> {
+            let files_under = |dir: &std::path::Path| -> anyhow::Result<Vec<String>> {
+                let mut names = Vec::new();
+                for entry in std::fs::read_dir(dir)? {
+                    names.push(entry?.file_name().to_string_lossy().into_owned());
+                }
+                names.sort();
+                Ok(names)
+            };
+            for mode in ["uncached", "cached"] {
+                let dir = tempfile::tempdir()?;
+                let (input, home, cache) = (
+                    dir.path().join("input"),
+                    dir.path().join("home"),
+                    dir.path().join("cache"),
+                );
+                std::fs::create_dir(&input)?;
+                std::fs::create_dir(&home)?;
+                let mut child = std::process::Command::new(std::env::current_exe()?);
+                child
+                    .args([
+                        "--exact",
+                        "external_account::tests::with_cache::public_constructor_child",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD_ENV, mode)
+                    .env("HOME", &home)
+                    .env(
+                        "GOOGLE_APPLICATION_CREDENTIALS",
+                        input.join("credentials.json"),
+                    )
+                    .env(ID_TOKEN_SERVICE_ACCOUNT_ENV, SA)
+                    .env_remove(CACHE_DIR_ENV);
+                if mode == "cached" {
+                    child.env(CACHE_DIR_ENV, &cache);
+                }
+                let output = child.output()?;
+                assert!(
+                    output.status.success(),
+                    "{mode}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                assert_eq!(std::fs::read_to_string(input.join("child-finished"))?, mode);
+
+                // Nothing in the home directory either way; a cache only when one was named.
+                assert_eq!(files_under(&home)?, Vec::<String>::new(), "{mode}");
+                if mode == "cached" {
+                    let names = files_under(&cache)?;
+                    assert_eq!(names.len(), 2, "{names:?}");
+                    assert!(names[0].ends_with(".json") && names[1].ends_with(".lock"));
+                } else {
+                    assert!(!cache.exists());
+                    assert_eq!(
+                        files_under(dir.path())?,
+                        ["home".to_string(), "input".to_string()]
+                    );
+                }
             }
             Ok(())
         }

@@ -33,13 +33,20 @@ The more detailed heuristic is:
 
 ## Caching external account ID tokens
 
-An external account client exchanges tokens with Google every time a process starts. A tool that is run many times in a row, such as a Bazel credential helper, can exhaust the Security Token Service quota that way. To share tokens between the processes of one workload, set `DTOKENZ_CACHE_DIR` to an absolute path of a directory that belongs to that workload alone, for example a per-job directory that is deleted when the job ends:
+An external account client exchanges tokens with Google every time a process starts. A tool that is run many times in a row, such as a Bazel credential helper, can exhaust the Security Token Service quota that way. To share ID tokens between the processes of one job, set `DTOKENZ_CACHE_DIR` to the absolute path of a directory.
 
-- ID tokens are stored there in plain text, in files with mode 0600, and reused until four minutes before they expire. Access tokens are never stored.
-- A token is only reused for the same credential file, service account, OAuth client id and scopes.
-- A file lock lets one process fetch while the others wait for its token. They wait for 20 seconds at most.
-- A throttled exchange (`quota_exceeded`) or other transient failure is retried up to three times, for about 15 seconds at most. After a failure, other processes fail without trying for 15 seconds.
-- The directory is created with mode 0700 if it is missing. If other users can access it, it is not used.
+> **The directory must be private to one job or identity, and deleted with it.** Tokens are stored there in plain text. A cached token is tied to the credential file, not to the subject that file federates as: finding out the subject means running the credential's executable in every process, which is the work the cache exists to avoid. Two workloads that share both the directory and the credential file share tokens. Never point jobs with different identities at one directory.
+
+With the variable set:
+
+- ID tokens are stored in files with mode 0600 and reused until four minutes before they expire. Access tokens are never stored.
+- A token is only reused for the same credential file (its contents, path, inode and modification time), service account, OAuth client id and scopes. A job that writes its own credential file therefore never reuses another job's token.
+- A file lock lets one process fetch while the others wait for its token.
+- A throttled exchange (`quota_exceeded`) or other transient failure is retried up to three times. After a failure, other processes fail without trying for 15 seconds.
+- One call takes 20 seconds at most, counting the wait for another process, the fetch and its retries. A request still unanswered then is abandoned.
+- The directory is created with mode 0700 if it is missing. It is not used if it is a symbolic link, is owned by another user, or is accessible by other users. Cache files that are links, or that other users can access, are ignored.
+
+If the directory cannot be used, the process logs a warning that starts `dtokenz token cache DISABLED`, names the directory and the reason, and fetches its own tokens. Look for that line if the quota errors come back.
 
 Without `DTOKENZ_CACHE_DIR` nothing is cached or retried. The cache is only available on unix.
 

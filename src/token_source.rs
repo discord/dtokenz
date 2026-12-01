@@ -205,7 +205,7 @@ pub struct Token {
 }
 
 impl Token {
-    fn decode_self_signed_jwt(token: String) -> anyhow::Result<Token> {
+    pub(crate) fn decode_self_signed_jwt(token: String) -> anyhow::Result<Token> {
         let Some(b64_json) = token.split('.').nth(1) else {
             return Err(anyhow::anyhow!(
                 "Could not find encoded JWT claims in token"
